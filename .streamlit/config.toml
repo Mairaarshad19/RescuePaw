@@ -1,0 +1,40 @@
+[theme]
+base = "light"
+primaryColor = "#FF6B2C"
+backgroundColor = "#EDF1F2"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F2A33"
+borderColor = "#CBD6DA"
+linkColor = "#17697A"
+blueBackgroundColor = "#E1EEF1"
+blueTextColor = "#0F4C5A"
+showWidgetBorder = true
+baseRadius = "8px"
+buttonRadius = "8px"
+font = "Archivo, 'Segoe UI', sans-serif"
+headingFont = "Archivo, 'Segoe UI', sans-serif"
+
+[[theme.fontFaces]]
+family = "Archivo"
+url = "app/static/archivo.woff2"
+weight = "100 900"
+style = "normal"
+
+[theme.sidebar]
+backgroundColor = "#0F2A33"
+secondaryBackgroundColor = "#1B3E49"
+textColor = "#E4EDEF"
+borderColor = "#2C525E"
+
+[server]
+enableStaticServing = true
+showEmailPrompt = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[runner]
+magicEnabled = false

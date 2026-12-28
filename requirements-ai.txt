@@ -1,0 +1,2 @@
+-r requirements.txt
+crewai[google-genai]==1.15.54
