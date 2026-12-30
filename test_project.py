@@ -91,3 +91,21 @@ for call in [lambda: actions.register_animal(cust, "X", "cat", "ok"), lambda: ac
     except PermissionError:
         pass
 print("All tests passed")
+
+# live view: watching the model must not change it, and controls must drive it
+import json
+from sim import Params, Shelter
+from viz import snapshot
+watched = Shelter(Params(), 3)
+for _ in range(Params().days * 24):
+    watched.step(); json.dumps(snapshot(watched))
+assert watched.results() == Shelter(Params(), 3).run().results()
+from streamlit.testing.v1 import AppTest
+at = AppTest.from_string("import viz\nfrom sim import Params\nviz.panel(Params())").run()
+press = lambda label: next(b for b in at.button if b.label == label).click().run()
+press("Step 1 hour"); assert at.session_state.live_model.hour == 1
+press("Resume"); assert at.session_state.live_run == "on"
+press("Pause"); assert at.session_state.live_run == "paused"
+press("Reset"); assert at.session_state.live_model.hour == 0
+press("Start"); assert at.session_state.live_run == "on" and not at.exception
+print("Live view tests passed")

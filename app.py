@@ -11,6 +11,7 @@ import db
 import insights
 import ui
 from agents import answer
+import viz
 from sim import Params, Shelter, experiment, optimize, TARGETS
 
 st.set_page_config(page_title="RescuePaw AI", page_icon=":material/pets:", layout="wide")
@@ -435,7 +436,9 @@ elif page == "ABM simulation":
                    capacity=c2.slider("Kennels", 20, 120, 60, 10), arrivals_per_day=c2.slider("Rescues per day", 1, 20, 8),
                    adopters_per_day=c3.slider("Adopters per day", 1, 25, 10),
                    transport_hours=c3.slider("Transport hours", 0, 24, 3))
-    one, two, three = st.tabs(["Run a scenario", "Compare doctors", "Find the best setup"])
+    one, two, three, live = st.tabs(["Run a scenario", "Compare doctors", "Find the best setup", "Live view"])
+    with live:
+        viz.panel(p)
     with one:
         if st.button("Run simulation", type="primary"):
             ui.figures([(ui.readable(k), v) for k, v in experiment(p).items()])

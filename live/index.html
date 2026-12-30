@@ -1,0 +1,56 @@
+<!doctype html><meta charset="utf-8"><style>
+*{box-sizing:border-box}body{margin:0;font:14px Archivo,"Segoe UI",sans-serif;color:#0F2A33}
+.bar{background:#0F2A33;color:#fff;border-radius:14px;padding:12px 18px;display:flex;flex-wrap:wrap;gap:10px 30px;margin-bottom:12px}
+.bar small{display:block;color:#a9bcc2}.bar b{font-size:20px}
+#now{background:#fff;border-left:5px solid #FF6B2C;border-radius:10px;padding:10px 14px;margin-bottom:12px;min-height:42px}
+#flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
+.card{position:relative;background:#fff;border:1px solid #d5dee1;border-top:5px solid var(--c);border-radius:14px;padding:12px;min-height:400px}
+.card:not(:last-child)::after{content:"›";position:absolute;right:-12px;top:36px;font-size:28px;color:#FF6B2C;z-index:2}
+h4{margin:0;font-size:15px}p{margin:3px 0;font-size:12px;color:#5b7078;min-height:32px}
+.n{font-size:34px;font-weight:750;color:var(--c)}
+.pets{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.pet{position:relative;text-align:center;font-size:11px;color:#5b7078}
+.pet img{width:48px;height:48px;border-radius:50%;box-shadow:0 2px 8px #0f2a3333;border:3px solid #fff}
+.pet.u img{border-color:#e0362c}.pet.u::after{content:"urgent";display:block;color:#e0362c;font-weight:700}
+.who{display:flex;align-items:center;gap:8px;background:#eef3f4;border-radius:10px;padding:6px 8px;margin-bottom:6px;font-size:12px}
+.who.busy{background:#ffe6da}.who .pet img{width:38px;height:38px}
+</style><div class="bar" id="bar"></div><div id="now"></div><div id="flow"></div>
+<script>
+const STEPS=[["transit","1. Rescue on the way","Reported animals travelling to the shelter","#E9B44C"],
+["intake","2. Registration","Staff register one animal each per hour","#FF6B2C"],
+["exam_wait","3. Waiting for doctor","Urgent animals go first","#c2571f"],
+["exam","4. Examination","A doctor checks the animal","#17697A"],
+["recovery","5. Recovery","Treatment and rest","#7a5ea8"],
+["adoptable","6. Ready for adoption","Waiting in kennels for a home","#3b8c5a"],
+["adopted","7. Adopted","Latest animals that found a home","#0F2A33"]];
+let art,homes=[],known={},lastT=-1;
+const send=(type,d)=>parent.postMessage({isStreamlitMessage:true,type,...d},"*");
+const pet=a=>`<div class="pet${a.urgent?" u":""}" data-id="${a.id}"><img alt="${a.species}" src="${art[a.species][a.id%5]}">#${a.id}</div>`;
+function draw(d,ms){
+  const before={};document.querySelectorAll("[data-id]").forEach(e=>before[e.dataset.id]=e.getBoundingClientRect());
+  const t=d.day*24+d.clock;if(t<lastT||!(d.events.length||d.animals.length)){homes=[];known={}}
+  d.animals.forEach(a=>known[a.id]=a);
+  if(t!==lastT)d.events.filter(e=>e[0]==="adopt").forEach(e=>known[e[2]]&&homes.unshift({...known[e[2]],urgent:false}));
+  lastT=t;
+  const says=d.events.filter(e=>e[0]!=="feed"&&e[0]!=="visit").map(([k,,id])=>({register:`Staff registered animal #${id}`,exam:`Doctor is examining animal #${id}`,adopt:`Animal #${id} was adopted 🎉`})[k]);
+  const fed=d.events.filter(e=>e[0]==="feed").length;if(fed)says.push(`Staff fed ${fed} animals`);
+  const visits=d.events.filter(e=>e[0]==="visit").length;if(visits)says.push(`🚶 ${visits} adopter(s) visited`);
+  document.getElementById("now").innerHTML="<b>This hour: </b>"+(says.join(" · ")||(d.open?"No activity yet":"Shelter is closed for the night; rescues can still arrive"));
+  document.getElementById("bar").innerHTML=[["Time",`Day ${d.day}, ${String(d.clock).padStart(2,"0")}:00 ${d.open?"☀️":"🌙"}`],["Kennels used or reserved",`${d.kennels} / ${d.capacity}`],
+   ["Free doctors",d.open?`${d.free_doctors} / ${d.doctors.length}`:"Off shift"],["Average wait",d.avg_wait+" h"],["Adoptions",d.adopted],["Turned away",d.turned_away]].map(([k,v])=>`<div><small>${k}</small><b>${v}</b></div>`).join("");
+  document.getElementById("flow").innerHTML=STEPS.map(([key,title,text,col])=>{
+    let list=key==="adopted"?homes:d.animals.filter(a=>a.state===key),n=key==="adopted"?d.adopted:list.length,top="";
+    if(key==="intake")top=d.staff.map((id,i)=>{const r=d.events.find(e=>e[0]==="register"&&e[1]===id),f=d.events.filter(e=>e[0]==="feed"&&e[1]===id).length;
+      return `<div class="who${r||f?" busy":""}">🧑‍💼 Staff ${i+1}: ${r?"registered #"+r[2]:f?"feeding "+f:d.open?"free":"off shift"}</div>`}).join("");
+    if(key==="exam"){top=d.doctors.map((v,i)=>{const e=d.events.find(e=>e[0]==="exam"&&e[1]===v.id),a=known[v.patient??(e&&e[2])];
+      if(a)list=list.filter(x=>x.id!==a.id);
+      return `<div class="who${a?" busy":""}">🧑‍⚕️ Doctor ${i+1}: ${a?"with"+pet(a):d.open?"free":"off shift"}</div>`}).join("");list=list.filter(a=>!d.events.some(e=>e[2]===a.id))}
+    const max=key==="intake"||key==="exam"?6:12;
+    return `<div class="card" style="--c:${col}"><h4>${title}</h4><p>${text}</p><div class="n">${n}</div>${top}<div class="pets">${list.slice(0,max).map(pet).join("")}</div>${list.length>max?`<p>+${list.length-max} more</p>`:""}</div>`}).join("");
+  document.querySelectorAll("[data-id]").forEach(e=>{const o=before[e.dataset.id],r=e.getBoundingClientRect();
+    if(!o)e.animate([{opacity:0,transform:"scale(.4)"},{opacity:1,transform:"none"}],ms);
+    else if(o.x!==r.x||o.y!==r.y){e.style.zIndex=5;e.animate([{transform:`translate(${o.x-r.x}px,${o.y-r.y}px)`},{transform:"none"}],{duration:ms,easing:"ease-in-out"})}});
+  send("streamlit:setFrameHeight",{height:document.body.scrollHeight+4})}
+addEventListener("message",e=>{if(e.data.type!=="streamlit:render")return;art=e.data.args.art;draw(e.data.args.data,e.data.args.ms)});
+send("streamlit:componentReady",{apiVersion:1});
+</script>
