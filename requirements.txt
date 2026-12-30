@@ -3,3 +3,4 @@ mesa==3.3.1; python_version < "3.12"
 streamlit==1.69.0
 plotly==7.3.0
 pandas
+crewai[google-genai]==1.15.54
