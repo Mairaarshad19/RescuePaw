@@ -34,6 +34,24 @@ def register(username, name, password, role, phone=""):
     db.execute("INSERT INTO users(username,name,role,phone,salt,hash,approved) VALUES(?,?,?,?,?,?,?)",
                (username, name, role, phone.strip(), salt.hex(), _hash(password, salt), approved))
 
+def recover_admin(username, password):
+    """Sets the one admin login to the values in Streamlit Secrets; only the app owner can edit those."""
+    username = username.strip().lower()
+    if not username or len(password) < 8:
+        return
+    rows = db.query("SELECT * FROM users WHERE role='manager'")
+    if not rows:
+        if not db.query("SELECT 1 FROM users WHERE username=?", (username,)):
+            register(username, "Admin", password, "manager")
+        return
+    admin = rows[0]
+    if db.query("SELECT 1 FROM users WHERE username=? AND id!=?", (username, admin["id"])):
+        return                      # never take over somebody else's username
+    if admin["username"] != username or admin["hash"] != _hash(password, bytes.fromhex(admin["salt"])):
+        salt = os.urandom(16)
+        db.execute("UPDATE users SET username=?, salt=?, hash=?, approved=1 WHERE id=?",
+                   (username, salt.hex(), _hash(password, salt), admin["id"]))
+
 def login(username, password):
     rows = db.query("SELECT * FROM users WHERE username=?", (username.strip().lower(),))
     if not rows or not hmac.compare_digest(rows[0]["hash"], _hash(password, bytes.fromhex(rows[0]["salt"]))):

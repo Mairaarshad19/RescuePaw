@@ -3,6 +3,7 @@ Offline mode (default) uses rules. With a Gemini key, CrewAI agents do the same 
 import json, os, re
 from dataclasses import replace
 import actions
+import commands
 import db
 import insights
 from sim import Params, TARGETS, experiment, optimize
@@ -219,10 +220,17 @@ def customer_offline(question, user):
         text = "I can help you report an animal, see pets for adoption, or check your own requests."
     return reply(user, ["Evaluator"], text, {"mine": d})
 
-def answer_offline(question, user):
-    done = act(question, user)
+# a message that starts like an order must never be answered with an unrelated list
+ORDER = r"^\s*(please\s+)?(register|change|set|give|add|make|assign|approve|reject|block|accept|cancel|create|update|remove|delete|mark)\b"
+
+def answer_offline(question, user, history=()):
+    done = commands.run(question, user, history) or act(question, user)
     if done:
         return done
+    if user["role"] != "customer" and re.search(ORDER, question, re.I) and not is_simulation(question):
+        return reply(user, [], "I could not do that, so nothing was changed. Please name the record, for example: "
+                               "'register a cat named Mimi', 'mark Mano as in care' or 'give Simba to Maira for adoption'. "
+                               "Your role may also not allow this action.")
     if user["role"] == "customer":
         return customer_offline(question, user)
     allowed = ALLOWED[user["role"]]
@@ -408,6 +416,11 @@ def make_tools(user, used, saved, waiting):
         """Prepare approving or rejecting a pending adoption request. The user confirms it with a button."""
         return ask_first("decide_adoption", animal_name, "approved" if approve else "rejected", adopter)
 
+    @tool("decide_adoption_request")
+    def decide_adoption_request(request_id: int, approve: bool) -> str:
+        """Prepare approving or rejecting an adoption request by its number. The user confirms it with a button."""
+        return ask_first("decide_request", request_id, "approved" if approve else "rejected")
+
     @tool("list_accounts")
     def list_accounts() -> str:
         """User accounts and whether they are approved."""
@@ -442,7 +455,7 @@ def make_tools(user, used, saved, waiting):
 
     shelter = [animals_in_shelter, register_animal, set_animal_status]
     requests = [create_rescue_request, set_request_status, accept_request]
-    adoptions = [search_animals, adoption_requests, add_adoption_request, decide_adoption]
+    adoptions = [search_animals, adoption_requests, add_adoption_request, decide_adoption, decide_adoption_request]
     return {"customer": {"rescue": [report_animal, my_requests],
                          "adoption": [search_animals, request_adoption, my_requests]},
             "vet": {"rescue": shelter,
@@ -536,7 +549,7 @@ def answer(question, user, use_ai=False, history=()):
                 problem = ai_problem(e)
             if saved or waiting:        # already handled, so the offline agent must not repeat it
                 return reply(user, [], "\n\n".join(saved) or "Please check this and press Confirm.", None, [problem], waiting)
-        out = answer_offline(question, user)
+        out = answer_offline(question, user, history)
         if problem:
             out["notes"].append(problem + " Showing the offline answer.")
         return out

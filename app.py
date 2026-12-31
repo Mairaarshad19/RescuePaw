@@ -1,6 +1,4 @@
-import json
 import os
-import tomllib
 from dataclasses import replace
 import pandas as pd
 import plotly.graph_objects as go
@@ -11,14 +9,21 @@ import db
 import insights
 import ui
 from agents import answer
+import viz
 from sim import Params, Shelter, experiment, optimize, TARGETS
 
 st.set_page_config(page_title="RescuePaw AI", page_icon=":material/pets:", layout="wide")
 db.init()
-SECRETS = os.path.join(ui.HERE, ".streamlit", "secrets.toml")
-if not os.getenv("GEMINI_API_KEY") and os.path.exists(SECRETS):
-    with open(SECRETS, "rb") as f:
-        os.environ["GEMINI_API_KEY"] = tomllib.load(f).get("GEMINI_API_KEY", "")
+# the Gemini key comes only from Streamlit Secrets and is shared by all users on the server
+try:
+    os.environ["GEMINI_API_KEY"] = str(st.secrets["GEMINI_API_KEY"]).strip()
+except (KeyError, FileNotFoundError):
+    os.environ.pop("GEMINI_API_KEY", None)
+# forgotten admin login: add ADMIN_USERNAME and ADMIN_PASSWORD to Secrets
+try:
+    auth.recover_admin(str(st.secrets["ADMIN_USERNAME"]), str(st.secrets["ADMIN_PASSWORD"]))
+except (KeyError, FileNotFoundError):
+    pass
 with open(os.path.join(ui.HERE, "style.css"), encoding="utf-8") as f:
     st.html(f"<style>{f.read()}</style>")
 today = lambda: str(pd.Timestamp.today().date())
@@ -186,18 +191,7 @@ if page == "Dashboard":
 elif page == "AI chatbot":
     has_key = bool(os.getenv("GEMINI_API_KEY"))
     use_ai = st.toggle("Use Gemini agents (CrewAI)", value=has_key, disabled=not has_key,
-                       help="The admin adds the API key here. Offline rules are used otherwise.")
-    if role == "manager":
-        with st.expander("Gemini API key", icon=":material/key:"):
-            with st.form("key", clear_on_submit=True, border=False):
-                key = st.text_input("Key from Google AI Studio", type="password").strip()
-                if st.form_submit_button("Save key") and key:
-                    os.makedirs(os.path.dirname(SECRETS), exist_ok=True)
-                    with open(SECRETS, "w") as f:
-                        f.write(f"GEMINI_API_KEY = {json.dumps(key)}\n")
-                    os.environ["GEMINI_API_KEY"] = key
-                    st.session_state.flash = "Key saved on this computer."
-                    st.rerun()
+                       help="When off or unavailable, offline rules answer.")
     log = st.session_state.setdefault(f"chat_{user['id']}", [])
     if not log and role == "customer":
         free = insights.search_animals()
@@ -435,7 +429,9 @@ elif page == "ABM simulation":
                    capacity=c2.slider("Kennels", 20, 120, 60, 10), arrivals_per_day=c2.slider("Rescues per day", 1, 20, 8),
                    adopters_per_day=c3.slider("Adopters per day", 1, 25, 10),
                    transport_hours=c3.slider("Transport hours", 0, 24, 3))
-    one, two, three = st.tabs(["Run a scenario", "Compare doctors", "Find the best setup"])
+    one, two, three, live = st.tabs(["Run a scenario", "Compare doctors", "Find the best setup", "Live view"])
+    with live:
+        viz.panel(p)
     with one:
         if st.button("Run simulation", type="primary"):
             ui.figures([(ui.readable(k), v) for k, v in experiment(p).items()])

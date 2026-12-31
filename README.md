@@ -4,7 +4,7 @@
 1. Install Python 3.12 from python.org (3.11 and 3.13 also work).
 2. Extract the zip, then double-click `run.bat`. The first run installs packages and takes a few minutes.
 3. Create the admin account when the page opens.
-4. Open AI chatbot, paste the Gemini API key and press Save key. Get a key from Google AI Studio.
+4. Add the Gemini key to Streamlit Secrets (see below), then open AI chatbot.
 
 By hand (Mac/Linux too):
 
@@ -52,7 +52,7 @@ Limits of this classroom prototype: refreshing the browser signs you out, there 
 or limit on sign-in attempts, and it should not be put on the public internet with real data.
 
 ## API key file
-The key is saved in `.streamlit/secrets.toml`. Do not submit or upload that file.
+Locally, create `.streamlit/secrets.toml` containing `GEMINI_API_KEY = "your-key"`. On Streamlit Cloud, paste the same line in the app's Settings, Secrets. Never upload the file to GitHub.
 
 ## How the chatbot works
 With Gemini on, the Manager agent picks the Rescue, Medical or Adoption and Analysis agent. That agent uses

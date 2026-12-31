@@ -2,6 +2,7 @@
 from datetime import date
 import auth
 import db
+from sim import Params
 
 STATUSES = ("needs attention", "in care", "available")
 
@@ -89,6 +90,8 @@ def register_animal(user, name, species, condition, status="needs attention", co
         raise ValueError("Species must be cat, dog or other.")
     if db.query("SELECT 1 FROM animals WHERE lower(name)=lower(?) AND status!='adopted'", (name.strip(),)):
         raise ValueError(f"An animal named {name} is already in the shelter. Choose another name.")
+    if len(db.query("SELECT 1 FROM animals WHERE status!='adopted'")) >= Params().capacity:
+        raise ValueError("All kennels are full, so no more animals can be registered.")
     db.add("animals", name=name.strip(), species=species, condition=condition, status=status, arrived=str(date.today()),
            color=color.strip().lower() or "unknown", gender=gender or "unknown", age=age,
            temperament=temperament or "unknown", vaccinated=int(vaccinated))
@@ -104,6 +107,8 @@ def set_animal_status(user, animal, status):
 
 def create_request(user, reporter, location, details):
     _only(user, "manager", "staff")
+    if db.query("SELECT 1 FROM rescue_requests WHERE location=? AND details=? AND status IN ('pending','assigned')", (location, details)):
+        raise ValueError("That rescue request is already open.")
     db.add("rescue_requests", reporter=reporter, location=location, details=details, status="pending", created=str(date.today()))
     return f"Rescue request created for {location}."
 
@@ -162,6 +167,8 @@ def create_adoption(user, animal, adopter, contact):
     a = find_animal(animal)
     if a["status"] != "available":
         raise ValueError(f"{a['name']} is not available for adoption.")
+    if db.query("SELECT 1 FROM adoptions WHERE animal_id=? AND lower(adopter)=lower(?) AND status='pending'", (a["id"], adopter)):
+        raise ValueError(f"{adopter} already has a pending request for {a['name']}.")
     db.add("adoptions", animal_id=a["id"], adopter=adopter, contact=contact, status="pending", date=str(date.today()))
     return f"Adoption request for {a['name']} by {adopter} was added."
 
@@ -204,7 +211,21 @@ def set_account_access(user, account, allow, dry=False):
     auth.set_approved(user, rows[0]["id"], allow)
     return f"The account of {who} is {'approved' if allow else 'blocked'}."
 
-CONFIRM = {f.__name__: f for f in (prescribe, decide_adoption, set_account_access)}
+def decide_request(user, number, decision, dry=False):
+    _only(user, "manager", "staff")
+    rows = db.query("SELECT a.*, n.name animal FROM adoptions a JOIN animals n ON n.id=a.animal_id WHERE a.id=?", (number,))
+    if not rows:
+        raise ValueError(f"There is no adoption request number {number}.")
+    r = rows[0]
+    if r["status"] != "pending" or decision not in ("approved", "rejected"):
+        raise ValueError(f"Adoption request {number} is already {r['status']}.")
+    what = f"adoption request {number} ({r['animal']} by {r['adopter']})"
+    if dry:
+        return f"{'Approve' if decision == 'approved' else 'Reject'} {what}"
+    db.set_value("adoptions", "status", decision, number)
+    return f"The {what} is {decision}."
+
+CONFIRM = {f.__name__: f for f in (prescribe, decide_adoption, decide_request, set_account_access)}
 
 def prepare(user, action, *args):
     """Check a hard-to-undo action and describe it, without doing it."""

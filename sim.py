@@ -53,12 +53,15 @@ class Staff(mesa.Agent):
             return
         queue = m.in_state("intake")
         if queue:
-            min(queue, key=Animal.priority).state = "exam_wait"
+            a = min(queue, key=Animal.priority)
+            a.state = "exam_wait"
+            m.events.append(("register", self.unique_id, a.unique_id))
             m.busy["staff"] += m.measuring()
             return
         hungry = [a for a in m.animals() if not a.fed and a.state != "transit"][:6]
         for a in hungry:
             a.fed = True
+            m.events.append(("feed", self.unique_id, a.unique_id))
         m.busy["staff"] += bool(hungry) and m.measuring()
 
 class Doctor(mesa.Agent):
@@ -76,6 +79,8 @@ class Doctor(mesa.Agent):
             self.patient = min(queue, key=Animal.priority)
             self.patient.state, self.left = "exam", m.p.exam_hours
             m.log_wait(self.patient)
+            m.live_waits.append(m.hour - self.patient.arrived)
+        m.events.append(("exam", self.unique_id, self.patient.unique_id))
         self.left -= 1
         m.busy["doctor"] += m.measuring()
         if self.left <= 0:
@@ -92,8 +97,11 @@ class Adopter(mesa.Agent):
         for a in matches[:5]:
             if m.random.random() < 0.3:
                 m.count("adopted")
+                m.live["adopted"] += 1
+                m.events.append(("adopt", self.unique_id, a.unique_id))
                 a.remove()
                 break
+        m.events.append(("visit", self.unique_id, None))
         self.remove()
 
 class Shelter(mesa.Model):
@@ -102,6 +110,9 @@ class Shelter(mesa.Model):
         self.p, self.hour = params, 0
         self.stats = dict(reports=0, turned_away=0, adopted=0, missed_meals=0)
         self.busy = dict(staff=0, doctor=0)
+        # for the live view only: what happened this hour, and totals since hour 0
+        self.events, self.live_waits = [], []
+        self.live = dict(adopted=0, turned_away=0)
         self.waits, self.urgent_waits, self.occupancy, self.history = [], [], [], []
         Staff.create_agents(self, params.staff)
         Doctor.create_agents(self, params.doctors)
@@ -128,6 +139,7 @@ class Shelter(mesa.Model):
 
     def step(self):
         p = self.p
+        self.events = []
         # rescue reports can come at any hour; a full shelter must refuse
         if self.random.random() < p.arrivals_per_day / 24:
             self.count("reports")
@@ -135,6 +147,7 @@ class Shelter(mesa.Model):
                 Animal(self)
             else:
                 self.count("turned_away")
+                self.live["turned_away"] += 1
         if self.is_open() and self.random.random() < p.adopters_per_day / (CLOSE - OPEN):
             Adopter(self)
         self.agents.shuffle_do("step")
