@@ -1,6 +1,10 @@
 .streamlit/secrets.toml
-rescuepaw.db
+secrets.toml
+.env
+.env.*
+!.env.example
 venv/
 test_gemini_results.txt
-.env
-secrets.toml
+__pycache__/
+*.pyc
+rescuepaw.db

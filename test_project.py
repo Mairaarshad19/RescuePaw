@@ -109,7 +109,6 @@ press("Pause"); assert at.session_state.live_run == "paused"
 press("Reset"); assert at.session_state.live_model.hour == 0
 press("Start"); assert at.session_state.live_run == "on" and not at.exception
 print("Live view tests passed")
-
 # admin recovery through Secrets
 db.PATH = os.path.join(tempfile.mkdtemp(), "r.db"); db.init()
 auth.recover_admin("owner", "firstpass1"); assert auth.login("owner", "firstpass1")

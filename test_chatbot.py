@@ -111,6 +111,7 @@ for messages, expect in [
         (("change the status of bruno to adopted",), "Nothing was changed"),
         (("give simba to maira for adoption", "03001234567"), "It is request 1"),
         (("Ali wants to adopt Coco, phone 03007654321",), "It is request 2"),
+        (("create adoption request for Coco by Noor Khan, phone 03007654322",), "Noor Khan"),
         (("add a new cat called Zara",), "registered"),
         (("set Zara's status to available",), "available"),
         (("give Dr. Sample One to Zara",), "assigned"),

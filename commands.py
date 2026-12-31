@@ -51,6 +51,16 @@ def run(question, user, history=()):
     number = int(number[1]) if number else None
     animal, medicine = named(question, "animals"), named(question, "medicines")
 
+    detail = re.search(r"\bfor\s+(\w+)\s+(?:by|from)\s+([A-Za-z .]+?)[, ]+(?:phone|contact|number)?\s*:?\s*([\d+][\d -]{5,}|\S+@\S+)$", text, re.I)
+    if detail and has(r"\badopt") and has(r"\b(create|add|new|register)\b"):
+        need(user, "manager", "staff")
+        pet = actions.find_animal(detail[1])
+        if pet["status"] != "available":
+            return say(f"{pet['name']} is not available for adoption yet. Nothing was changed.")
+        done = actions.create_adoption(user, pet["name"], detail[2].strip(), detail[3])
+        new = db.query("SELECT max(id) n FROM adoptions")[0]["n"]
+        return say(f"{done} It is request {new}. To finish, say: approve adoption request {new}")
+
     if animal and has(r"\badopted\b") and has(r"\b(status|mark|change|set|update|make)\b"):
         return say(f"A status cannot be set to adopted directly; adoption needs a request. Nothing was changed. "
                    f"Say: give {animal} to (person's name) for adoption")
@@ -75,7 +85,7 @@ def run(question, user, history=()):
             item = actions.prepare(user, "decide_request", number, "rejected" if verdict[1] == "reject" else "approved")
             return say("Please check this and press Confirm.", confirm=[item])
         if has(r"\b(create|new)\b"):
-            return say("Write it like this: adoption request for Coco by Ali, phone 03001234567")
+            return say("Write it like this: create adoption request for Coco by Ali Khan, phone 03001234567")
         if has(SEE) and has(r"request"):
             need(user, "manager", "staff")
             return listed("Adoption requests", db.query("SELECT a.id,n.name animal,a.adopter,a.contact,a.status,a.date "
@@ -114,7 +124,7 @@ def run(question, user, history=()):
         if medicine:
             stock = db.query("SELECT stock FROM medicines WHERE name=?", (medicine,))[0]["stock"]
             return say(actions.set_stock(user, medicine, stock + amount))
-        m = re.search(r"(?:units? of|medicine)\s+([A-Za-z][A-Za-z -]*?)(?:\s+(?:with|stock|\d).*)?$", text, re.I)
+        m = re.search(r"(?:units? of|medicine)\s+([A-Za-z][\w -]*?)(?:\s+(?:with|stock|\d).*)?$", text, re.I)
         return say(actions.add_medicine(user, m[1], amount) if m and amount >= 0 else "I could not find that medicine.")
     if has(r"record") and has(r"\b(add|write|new)\b"):
         m = re.search(r"\bfor\s+([\w#]+)\s*[:,-]\s*(.+)$", text, re.I)
