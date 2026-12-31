@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS prescriptions(id INTEGER PRIMARY KEY, animal_id INTEG
   doctor_id INTEGER NOT NULL REFERENCES doctors, medicine_id INTEGER REFERENCES medicines,
   quantity INTEGER CHECK(quantity>0), date TEXT);
 CREATE TABLE IF NOT EXISTS adoptions(id INTEGER PRIMARY KEY, animal_id INTEGER REFERENCES animals,
-  adopter TEXT NOT NULL, contact TEXT, status TEXT CHECK(status IN ('pending','approved','rejected')), date TEXT);
+  adopter TEXT NOT NULL, contact TEXT, status TEXT CHECK(status IN ('pending','approved','rejected','cancelled')), date TEXT);
 """
 COLUMNS = {  # added to older databases automatically
     "animals": {"color": "TEXT", "gender": "TEXT", "age": "REAL", "temperament": "TEXT",
@@ -67,14 +67,29 @@ def execute(sql, args=()):
 
 def init():
     con = connect()
-    with con:
+    try:
         con.executescript(SCHEMA)
-        for table, columns in COLUMNS.items():
-            have = [c["name"] for c in con.execute(f"PRAGMA table_info({table})")]
-            for name, kind in columns.items():
-                if name not in have:
-                    con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
-    con.close()
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            for table, columns in COLUMNS.items():
+                have = [c["name"] for c in con.execute(f"PRAGMA table_info({table})")]
+                for name, kind in columns.items():
+                    if name not in have:
+                        con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            adoption_schema = con.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='adoptions'").fetchone()["sql"]
+            if "'cancelled'" not in adoption_schema.lower():
+                con.execute("""CREATE TABLE adoptions_new(
+                    id INTEGER PRIMARY KEY, animal_id INTEGER REFERENCES animals,
+                    adopter TEXT NOT NULL, contact TEXT,
+                    status TEXT CHECK(status IN ('pending','approved','rejected','cancelled')),
+                    date TEXT, user_id INTEGER)""")
+                con.execute("""INSERT INTO adoptions_new(id,animal_id,adopter,contact,status,date,user_id)
+                               SELECT id,animal_id,adopter,contact,status,date,user_id FROM adoptions""")
+                con.execute("DROP TABLE adoptions")
+                con.execute("ALTER TABLE adoptions_new RENAME TO adoptions")
+    finally:
+        con.close()
     if not query("SELECT 1 FROM animals") and not query("SELECT 1 FROM doctors"):
         seed()
 
@@ -89,15 +104,38 @@ def add(table, **values):
 
 def set_value(table, column, value, row_id):
     allowed = {("animals", "status"), ("rescue_requests", "status"), ("doctors", "available"),
-               ("medicines", "stock"), ("adoptions", "status"), ("animals", "doctor_id"), ("animals", "treated_on")}
+               ("medicines", "stock"), ("adoptions", "status"), ("animals", "doctor_id"),
+               ("animals", "treated_on"), ("animals", "condition")}
     if (table, column) not in allowed:
         raise ValueError("That field cannot be changed.")
-    if table == "adoptions" and value == "approved" and query(
-            "SELECT 1 FROM adoptions a JOIN animals n ON n.id=a.animal_id WHERE a.id=? AND n.status!='available'", (row_id,)):
-        raise ValueError("This animal is no longer available.")
+    if table == "adoptions" and column == "status":
+        if value not in ("approved", "rejected", "cancelled"):
+            raise ValueError("An adoption request can only be approved, rejected or cancelled.")
+        con = connect()
+        try:
+            with con:
+                row = con.execute("SELECT animal_id,status FROM adoptions WHERE id=?", (row_id,)).fetchone()
+                if not row:
+                    raise ValueError(f"There is no adoption request number {row_id}.")
+                if row["status"] != "pending":
+                    raise ValueError(f"Adoption request {row_id} is already {row['status']}.")
+                if value == "approved" and not con.execute(
+                        "SELECT 1 FROM animals WHERE id=? AND status='available'", (row["animal_id"],)).fetchone():
+                    raise ValueError("This animal is no longer available.")
+                changed = con.execute(
+                    "UPDATE adoptions SET status=? WHERE id=? AND status='pending'", (value, row_id)).rowcount
+                if changed != 1:
+                    raise ValueError(f"Adoption request {row_id} is no longer pending.")
+                if value == "approved":
+                    adopted = con.execute(
+                        "UPDATE animals SET status='adopted' WHERE id=? AND status='available'",
+                        (row["animal_id"],)).rowcount
+                    if adopted != 1:
+                        raise ValueError("This animal is no longer available.")
+        finally:
+            con.close()
+        return
     execute(f"UPDATE {table} SET {column}=? WHERE id=?", (value, row_id))
-    if table == "adoptions" and value == "approved":
-        execute("UPDATE animals SET status='adopted' WHERE id=(SELECT animal_id FROM adoptions WHERE id=?)", (row_id,))
 
 def prescribe(animal_id, doctor_id, medicine_id, quantity):
     """Record a vet-approved prescription and reduce stock in one transaction."""

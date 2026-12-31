@@ -34,6 +34,24 @@ def follow_up(question, history):
             return f"{asked} phone {contact[0]}"
     return question
 
+def request_reference(question):
+    if re.search(r"\badopt", question, re.I):
+        return None
+    by_id = re.search(r"\b(?:rescue\s+)?request(?:\s+(?:id|number))?\s*#?\s*(\d+)\b", question, re.I)
+    if by_id:
+        return {"request_id": int(by_id[1])}
+    latest = re.search(r"\b(?:latest|most recent)\s+(?:rescue\s+)?request\b", question, re.I)
+    location = re.search(
+        r"\b(?:rescue\s+)?requests?\s+(?:near|at|from)\s+(.+?)(?=\s+(?:to|for|by|with)\b|[,;.!?]|$)",
+        question, re.I)
+    if latest and location:
+        return {"location": location[1].strip(), "latest": True}
+    if latest:
+        return {"latest": True}
+    if location:
+        return {"location": location[1].strip()}
+    return None
+
 def run(question, user, history=()):
     """Returns a reply, or None so the older rules can handle the message."""
     from agents import reply, named
@@ -50,6 +68,30 @@ def run(question, user, history=()):
     number = re.search(r"(?:request|#|number|no\.?)\s*#?(\d+)", q)
     number = int(number[1]) if number else None
     animal, medicine = named(question, "animals"), named(question, "medicines")
+
+    reference = request_reference(text)
+    if reference and not has(r"\b(create|add|new|log)\b"):
+        rows = actions.find_rescue_requests(user, **reference)
+        if not rows:
+            return say("No rescue request matches that reference.")
+        if len(rows) > 1 and has(r"\b(assign|cancel|accept)\b"):
+            choices = ", ".join(f"#{r['id']} at {r['location']}" for r in rows)
+            return say(f"Several rescue requests match. Use one ID: {choices}.")
+        request = rows[0]
+        doctor = named(question, "doctors")
+        if has(r"\bassign\b") and (doctor or has(r"\b(?:doctor|vet|dr\.?)\b")):
+            return say(f"Request #{request['id']} at {request['location']} was not assigned to a doctor. "
+                       "The rescue request database has no doctor-assignment field; no data was changed.")
+        if has(r"\bcancel\b"):
+            return say(actions.set_request_status(user, request["id"], "cancelled"))
+        if has(r"\bassign\b"):
+            return say(actions.set_request_status(user, request["id"], "assigned"))
+        if has(r"\baccept\b"):
+            name = re.search(r"\b(?:as|named?|called)\s+([A-Za-z]+)\b", text, re.I)
+            return say(actions.accept_request(user, request["id"], name[1]) if name
+                       else f"Give the animal a name to accept request #{request['id']}; its description is not a name.")
+        matches = "; ".join(f"#{r['id']} at {r['location']} ({r['status']})" for r in rows)
+        return say("Matching rescue requests: " + matches, rows)
 
     detail = re.search(r"\bfor\s+(\w+)\s+(?:by|from)\s+([A-Za-z .]+?)[, ]+(?:phone|contact|number)?\s*:?\s*([\d+][\d -]{5,}|\S+@\S+)$", text, re.I)
     if detail and has(r"\badopt") and has(r"\b(create|add|new|register)\b"):
@@ -135,8 +177,8 @@ def run(question, user, history=()):
             "SELECT id,name,species,status FROM animals WHERE treated_on IS NULL AND status!='adopted'"))
     if has(r"treatment") and has(r"report|month"):
         need(user, "manager", "vet")
-        rows = [r for r in insights.treatments() if r["treated"].startswith(str(date.today())[:7])]
-        return listed("Animals treated this month", rows)
+        report = insights.treatment_report(str(date.today())[:7])
+        return listed("Animals treated this month (recorded treatment date)", report["treated"])
     if has(r"record|treatment|history") and has(SEE):
         need(user, "manager", "vet")
         sql = ("SELECT r.date,n.name animal,d.name doctor,r.notes FROM medical_records r JOIN animals n ON n.id=r.animal_id "

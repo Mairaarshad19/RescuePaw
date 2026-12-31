@@ -5,6 +5,7 @@ import db
 from sim import Params
 
 STATUSES = ("needs attention", "in care", "available")
+CONDITIONS = ("healthy", "injured", "ill", "recovering")
 
 def _only(user, *roles):
     if user["role"] not in roles:
@@ -34,6 +35,19 @@ def find_request(number):
     if not rows:
         raise ValueError(f"There is no rescue request number {number}.")
     return rows[0]
+
+def find_rescue_requests(user, location="", request_id=0, latest=False):
+    _only(user, "manager", "staff")
+    if request_id:
+        return db.query("SELECT id,reporter,location,details,status,created FROM rescue_requests WHERE id=?",
+                        (request_id,))
+    if location:
+        return db.query("SELECT id,reporter,location,details,status,created FROM rescue_requests "
+                        "WHERE lower(location) LIKE ? ORDER BY id DESC", (f"%{location.strip().lower()}%",))
+    if latest:
+        return db.query("SELECT id,reporter,location,details,status,created FROM rescue_requests "
+                        "ORDER BY id DESC LIMIT 1")
+    return db.query("SELECT id,reporter,location,details,status,created FROM rescue_requests ORDER BY id DESC")
 
 def own_doctor(user):
     rows = db.query("SELECT * FROM doctors WHERE user_id=?", (user["id"],))
@@ -105,6 +119,19 @@ def set_animal_status(user, animal, status):
     db.set_value("animals", "status", status, a["id"])
     return f"{a['name']} is now marked as {status}."
 
+def set_animal_condition(user, animal, condition):
+    _only(user, "manager", "vet")
+    condition = condition.strip().lower()
+    if condition not in CONDITIONS:
+        raise ValueError("Condition must be one of: " + ", ".join(CONDITIONS) + ".")
+    a = find_animal(animal)
+    if user["role"] == "vet" and not db.query(
+            "SELECT 1 FROM animals WHERE id=? AND doctor_id IN (SELECT id FROM doctors WHERE user_id=?)",
+            (a["id"], user["id"])):
+        raise ValueError(f"{a['name']} is not assigned to you.")
+    db.set_value("animals", "condition", condition, a["id"])
+    return f"{a['name']}'s condition is now {condition}; status remains {a['status']}."
+
 def create_request(user, reporter, location, details):
     _only(user, "manager", "staff")
     if db.query("SELECT 1 FROM rescue_requests WHERE location=? AND details=? AND status IN ('pending','assigned')", (location, details)):
@@ -172,6 +199,20 @@ def create_adoption(user, animal, adopter, contact):
     db.add("adoptions", animal_id=a["id"], adopter=adopter, contact=contact, status="pending", date=str(date.today()))
     return f"Adoption request for {a['name']} by {adopter} was added."
 
+def cancel_adoption_request(user, number):
+    _only(user, "manager", "staff", "customer")
+    rows = db.query("SELECT id,animal_id,adopter,status,user_id FROM adoptions WHERE id=?", (number,))
+    if not rows:
+        raise ValueError(f"There is no adoption request number {number}.")
+    request = rows[0]
+    if user["role"] == "customer" and request["user_id"] != user["id"]:
+        raise PermissionError("You can only cancel your own adoption request.")
+    if request["status"] != "pending":
+        raise ValueError(f"Adoption request {number} is already {request['status']}; only pending requests can be cancelled.")
+    db.set_value("adoptions", "status", "cancelled", number)
+    animal = db.query("SELECT name FROM animals WHERE id=?", (request["animal_id"],))[0]["name"]
+    return f"Adoption request {number} for {animal} by {request['adopter']} was cancelled."
+
 # The next three are hard to undo, so the chatbot only prepares them (dry=True) and the user presses Confirm.
 
 def prescribe(user, animal, medicine, quantity, dry=False):
@@ -200,15 +241,25 @@ def decide_adoption(user, animal, decision, adopter="", dry=False):
     db.set_value("adoptions", "status", decision, rows[0]["id"])
     return f"The adoption of {a['name']} by {rows[0]['adopter']} is {decision}."
 
+def find_account(account):
+    if isinstance(account, int):
+        rows = db.query("SELECT * FROM users WHERE id=? AND role!='manager'", (account,))
+    else:
+        term = account.strip().lower()
+        rows = db.query("SELECT * FROM users WHERE username=? AND role!='manager'", (term,))
+        if not rows:
+            rows = db.query("SELECT * FROM users WHERE lower(name)=? AND role!='manager'", (term,))
+    if len(rows) != 1:
+        raise ValueError(f"{'No' if not rows else 'More than one'} account matches '{account}'. Use the exact username.")
+    return rows[0]
+
 def set_account_access(user, account, allow, dry=False):
     _only(user, "manager")
-    rows = [u for u in db.query("SELECT * FROM users WHERE role!='manager'") if account.strip().lower() in (u["username"], u["name"].lower())]
-    if len(rows) != 1:
-        raise ValueError(f"{'No' if not rows else 'More than one'} account matches '{account}'. Use the username.")
-    who = f"{rows[0]['name']} ({auth.ROLES[rows[0]['role']]})"
+    target = find_account(account)
+    who = f"{target['name']} ({auth.ROLES[target['role']]})"
     if dry:
         return f"{'Approve' if allow else 'Block'} the account of {who}"
-    auth.set_approved(user, rows[0]["id"], allow)
+    auth.set_approved(user, target["id"], allow)
     return f"The account of {who} is {'approved' if allow else 'blocked'}."
 
 def decide_request(user, number, decision, dry=False):
@@ -229,6 +280,17 @@ CONFIRM = {f.__name__: f for f in (prescribe, decide_adoption, decide_request, s
 
 def prepare(user, action, *args):
     """Check a hard-to-undo action and describe it, without doing it."""
+    if action == "decide_adoption":
+        CONFIRM[action](user, *args, dry=True)
+        animal, decision = find_animal(args[0]), args[1]
+        adopter = args[2].strip().lower()
+        requests = [r for r in db.query(
+            "SELECT id,adopter FROM adoptions WHERE animal_id=? AND status='pending'", (animal["id"],))
+            if adopter in r["adopter"].lower()]
+        action, args = "decide_request", (requests[0]["id"], decision)
+    elif action == "set_account_access":
+        CONFIRM[action](user, *args, dry=True)
+        args = (find_account(args[0])["id"], *args[1:])
     return {"action": action, "args": args, "text": CONFIRM[action](user, *args, dry=True)}
 
 def confirm(user, item):

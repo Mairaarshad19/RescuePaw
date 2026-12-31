@@ -22,9 +22,10 @@ def rescue_data():
             "assigned_requests": db.query("SELECT * FROM rescue_requests WHERE status='assigned'")}
 
 def medical_data():
-    return {"available_doctors": db.query("SELECT name, phone FROM doctors WHERE available=1"),
+    return {"doctors": db.query("SELECT name, phone, available FROM doctors ORDER BY name"),
+            "available_doctors": db.query("SELECT name, phone FROM doctors WHERE available=1"),
             "medicine_stock": db.query("SELECT name, stock FROM medicines"),
-            "treatments": insights.treatments(),
+            "treatments": insights.treatment_report(),
             "records": db.query("SELECT * FROM medical_records ORDER BY id DESC LIMIT 10")}
 
 def adoption_data():
@@ -49,8 +50,10 @@ def simulate(question, runs=10, start=None):
     numbers = lambda pat: [int(n) for n in re.findall(rf"(\d+)\s*(?:{pat})", q)] + \
                           [int(n) for n in re.findall(rf"(?:{pat})\s*(?:to|=|of|is|:)?\s*(\d+)", q)]
     if re.search(r"optim|best|recommend|(how many|minimum)\s+(number of\s+)?(doctors?|vets?|staff|workers?|kennels?)", q):
+        live_population = db.query("SELECT COUNT(*) n FROM animals WHERE status!='adopted'")[0]["n"]
         rows = optimize(start or Params(), runs=runs)
-        return {"type": "optimize", "best": rows[0], "rows": rows[:5], "targets": TARGETS}
+        return {"type": "optimize", "best": rows[0], "rows": rows[:5], "targets": TARGETS,
+                "live_registered_animals": live_population}
     base, changes, compare = start or Params(), {}, None
     for key, pat in WORDS.items():
         found = numbers(pat)
@@ -64,6 +67,7 @@ def simulate(question, runs=10, start=None):
         changes["arrivals_per_day"] = base.arrivals_per_day * 2
     if not (changes or compare or re.search(r"simulat|what if|what happens", q)):
         return None
+    live_population = db.query("SELECT COUNT(*) n FROM animals WHERE status!='adopted'")[0]["n"]
     for key, value in list(changes.items()) + ([(compare[0], v) for v in compare[1]] if compare else []):
         low = 0 if key == "transport_hours" else 1
         if not low <= value <= 200:
@@ -75,7 +79,12 @@ def simulate(question, runs=10, start=None):
         scenarios = [("current setup", start or Params())] + ([("your scenario", base)] if changes else [])
     if start and "arrivals_per_day" not in changes and not (compare and compare[0] == "arrivals_per_day"):
         scenarios = with_busy_day(scenarios)
-    return {"type": "compare", "rows": [dict(scenario=n, **experiment(p, runs)) for n, p in scenarios]}
+    rows = []
+    for name, params in scenarios:
+        row = dict(scenario=name, doctors=params.doctors, staff=params.staff, capacity=params.capacity)
+        row.update(experiment(params, runs))
+        rows.append(row)
+    return {"type": "compare", "rows": rows, "live_registered_animals": live_population}
 
 # ---------- access control ----------
 ALLOWED = {"manager": {"rescue", "medical", "adoption", "simulation"}, "vet": {"rescue", "medical"},
@@ -106,6 +115,23 @@ def gather(name, user):
 def route(question):
     return [n for n, pat in ROUTES.items() if re.search(pat, question.lower())]
 
+def specialist_route(question):
+    q = question.lower()
+    if re.search(r"\b(account|username|user access|user account)\b", q):
+        return "accounts"
+    if re.search(r"\badopt(?:ion)?\b", q):
+        return "adoption"
+    if re.search(r"\b(rescue\s+requests?|requests?\s+(?:id|number)|request\s*#?\s*\d+|latest\s+(?:rescue\s+)?request|request\s+near)\b", q):
+        return "rescue"
+    if re.search(r"\b(condition|health|injur|ill|recover|healthy|doctor|doctors|dr\.?|vet|medicine|medicines|"
+                 r"treatment|treated|prescription|prescribe|stock)\b", q):
+        return "medical"
+    if is_simulation(question) or re.search(r"\b(monthly|report|per month)\b", q):
+        return "adoption"
+    if re.search(r"\b(animal|cat|dog|register|status|rescue)\b", q):
+        return "rescue"
+    return None
+
 def is_simulation(question):
     return bool(re.search(r"compare|simulat|what if|what happens|optim|best setup|recommend|double|"
                           r"how many (doctors|staff|vets|kennels)", question.lower()))
@@ -126,15 +152,32 @@ def reply(user, agents, text, data=None, notes=(), confirm=()):
     return {"agents": [TITLES[user["role"]], *agents], "text": text, "data": data, "notes": list(notes), "confirm": list(confirm)}
 
 def describe(result):
+    live = result["live_registered_animals"]
     if result["type"] == "optimize":
         b = result["best"]
         head = ("Cheapest tested setup meeting all targets" if b["meets_targets"]
                 else "No tested setup meets all targets. Closest one")
-        return (f"{head}: {b['doctors']} doctors, {b['staff']} staff, {b['capacity']} kennels "
-                f"(cost {b['daily_cost']} units/day). Turned away {b['turned_away_pct']}%, "
+        spare = max(0, b["capacity"] - b["expected_population"])
+        return (f"The database currently has {live} registered non-adopted animals. {head}: "
+                f"{b['doctors']} doctors, {b['staff']} staff, {b['capacity']} simulated kennels "
+                f"(average simulated population {b['expected_population']:.1f}; about {spare:.1f} places free; "
+                f"cost {b['daily_cost']} illustrative units/day). The run turned away "
+                f"{b['turned_away_pct']}% of arrivals ({b['turned_away_per_day']:.2f} per day); "
                 f"average wait {b['avg_wait_h']} h.")
-    return "\n".join(f"- {r['scenario']}: turned away {r['turned_away_pct']}%, wait {r['avg_wait_h']} h "
-                     f"(urgent {r['urgent_wait_h']} h), doctor load {r['doctor_load_pct']}%" for r in result["rows"])
+    lines = []
+    for r in result["rows"]:
+        spare = max(0, r["capacity"] - r["expected_population"])
+        shortage = (f"{r['turned_away_pct']}% of arrivals turned away "
+                    f"({r['turned_away_per_day']:.2f} per day)" if r["turned_away_pct"]
+                    else "no arrivals turned away in the simulated runs")
+        lines.append(
+            f"- {r['scenario']}: expected simulated population {r['expected_population']:.1f} "
+            f"(not the live registered-animal count); model capacity {r['capacity']} kennels, "
+            f"about {spare:.1f} places free. Scenario staffing: {r['doctors']} doctors and {r['staff']} staff; "
+            f"doctor load {r['doctor_load_pct']}%, staff load {r['staff_load_pct']}%. "
+            f"Capacity result: {shortage}. Food, medicine and budget consumption are not modeled.")
+    return (f"The database currently has {live} registered non-adopted animals. "
+            "The following figures are simulated, not live animal counts.\n" + "\n".join(lines))
 
 def search(question, user):
     """Questions about adoptable animals and their characteristics."""
@@ -193,6 +236,13 @@ def act(question, user):
         done = actions.set_stock(user, named(question, "medicines"), int(number[0]))
     elif re.search(CHANGE, q) and doctor and "available" in q:
         done = actions.set_doctor_available(user, doctor, not re.search(r"\bnot\b|unavailable|nahi", q))
+    elif re.search(CHANGE, q) and animal and (
+            re.search(r"\b(condition|health)\b", q) or any(
+                re.search(rf"\b{re.escape(c)}\b", q) for c in actions.CONDITIONS)):
+        condition = next((c for c in actions.CONDITIONS if re.search(rf"\b{re.escape(c)}\b", q)), None)
+        if not condition:
+            return reply(user, ["Medical", "Evaluator"], "Specify a condition: healthy, injured, ill or recovering.")
+        agent, done = "Medical", actions.set_animal_condition(user, animal, condition)
     elif re.search(CHANGE, q) and animal:
         status = next((x for x in actions.STATUSES if x in q), None)
         if not status:
@@ -238,10 +288,11 @@ def answer_offline(question, user, history=()):
         rows = insights.monthly_report()
         return reply(user, ["Adoption and analysis", "Evaluator"], "Monthly report from the database:", {"rows": rows})
     if "medical" in allowed and re.search(r"treat|assigned|ilaj", question.lower()):
-        rows = insights.treatments()
-        waiting = sum(r["treated"] == "not yet" for r in rows)
-        return reply(user, ["Medical", "Evaluator"], f"{len(rows) - waiting} animals treated, {waiting} not treated yet.",
-                     {"rows": rows})
+        report = insights.treatment_report()
+        text = (f"{report['treated_count']} animals have a recorded treatment date, and "
+                f"{report['not_treated_count']} have no recorded treatment date (not treated yet). "
+                "Shelter status 'needs attention' is tracked separately.")
+        return reply(user, ["Medical", "Evaluator"], text, report)
     found = search(question, user)
     if found:
         return found
@@ -252,8 +303,9 @@ def answer_offline(question, user, history=()):
         result = simulate(question, start=start)
         if result:
             return reply(user, ["Adoption and analysis", "Evaluator"], describe(result), result,
-                         [f"From the database: {start.doctors} available doctors, {start.arrivals_per_day} arrivals per day "
-                          "(last 30 days). Other values are assumptions, so this is not a real prediction."])
+                         [f"Database inputs: {start.doctors} available doctors and {start.arrivals_per_day} registered arrivals/day "
+                          "over the last 30 days. Staff and capacity are simulation defaults, not database values. "
+                          "This is simulated population, not the live animal count; food and medicine consumption are not modeled."])
     asked = route(question)
     names = [n for n in asked if n in allowed]
     if not names:
@@ -276,9 +328,9 @@ def answer_offline(question, user, history=()):
 
 # ---------- CrewAI + Gemini ----------
 SPECIALISTS = {
-    "rescue": ("Rescue and Animal Agent", "animals in the shelter, registering animals and their status, rescue requests, giving up a pet"),
-    "medical": ("Medical and Medicine Agent", "doctors, assigning a doctor, treatments, medical records, prescriptions, medicine stock"),
-    "accounts": ("Accounts Agent", "user accounts, approving or blocking them"),
+    "rescue": ("Rescue and Animal Agent", "animals in the shelter, registering animals and their status, rescue requests by ID or location, giving up a pet"),
+    "medical": ("Medical and Medicine Agent", "animal conditions, doctors, assigning doctors to animals, treatments, medical records, prescriptions, medicine stock"),
+    "accounts": ("Accounts Agent", "user accounts identified by exact username or display name, approving or blocking them"),
     "adoption": ("Adoption and Shelter Analysis Agent",
                  "adoptable animals and their characteristics, adoption requests, monthly report, simulation"),
 }
@@ -288,30 +340,45 @@ def make_tools(user, used, saved, waiting):
     used collects what was read, saved collects what was changed,
     waiting collects hard-to-undo actions for the user to confirm."""
     from crewai.tools import tool
+    saved_results = {}
+    prepared_results = {}
 
     def out(data):
         used.append(data)
         return json.dumps(data) if data else "No matching records."
 
     def change(action, *args):
+        key = (action.__name__, json.dumps(args, sort_keys=True, default=str))
+        if key in saved_results:
+            return saved_results[key]
         try:
             message = action(user, *args)
         except (ValueError, PermissionError) as e:
             used.append(f"Not saved: {e}")
             return f"Not saved: {e}"
+        saved_results[key] = message
         saved.append(message)
         used.append(message)
         return message
 
     def ask_first(action, *args):
+        key = (action, json.dumps(args, sort_keys=True, default=str))
+        if key in prepared_results:
+            return prepared_results[key]
         try:
             item = actions.prepare(user, action, *args)
         except (ValueError, PermissionError) as e:
             used.append(f"Not possible: {e}")
             return f"Not possible: {e}"
+        canonical_key = (item["action"], json.dumps(item["args"], sort_keys=True, default=str))
+        if canonical_key in prepared_results:
+            prepared_results[key] = prepared_results[canonical_key]
+            return prepared_results[key]
         waiting.append(item)
         used.append(f"Not done yet, waiting for the user to press Confirm: {item['text']}")
-        return used[-1]
+        prepared_results[key] = used[-1]
+        prepared_results[canonical_key] = used[-1]
+        return prepared_results[key]
 
     @tool("search_animals")
     def search_animals(species: str = "", color: str = "", gender: str = "", temperament: str = "", max_age: int = 0) -> str:
@@ -366,6 +433,11 @@ def make_tools(user, used, saved, waiting):
         """Change an animal's status to needs attention, in care or available."""
         return change(actions.set_animal_status, animal_name, status.lower())
 
+    @tool("set_animal_condition")
+    def set_animal_condition(animal_name: str, condition: str) -> str:
+        """Change only the animal's medical condition: healthy, injured, ill or recovering. This is not its shelter status."""
+        return change(actions.set_animal_condition, animal_name, condition)
+
     @tool("create_rescue_request")
     def create_rescue_request(reporter: str, location: str, details: str) -> str:
         """Log a rescue request that someone phoned in. All three values must come from the user."""
@@ -373,12 +445,27 @@ def make_tools(user, used, saved, waiting):
 
     @tool("set_request_status")
     def set_request_status(request_id: int, status: str) -> str:
-        """Change a rescue request to pending, assigned or cancelled. Find request_id with animals_in_shelter first."""
+        """Change a rescue request's status to pending, assigned or cancelled. Find its ID first; assigned does not mean assigned to a doctor."""
         return change(actions.set_request_status, request_id, status.lower())
+
+    @tool("find_rescue_request")
+    def find_rescue_request(location: str = "", request_id: int = 0, latest: bool = False) -> str:
+        """Find rescue requests by ID, location substring, or latest=True. Use the returned ID for an operation. Never use request details as an animal name."""
+        return out(actions.find_rescue_requests(user, location, request_id, latest))
+
+    @tool("assign_rescue_request_to_doctor")
+    def assign_rescue_request_to_doctor(request_id: int, doctor_name: str) -> str:
+        """Explain the limitation without changing data: rescue requests have no assigned-doctor field."""
+        rows = actions.find_rescue_requests(user, request_id=request_id)
+        if not rows:
+            return f"There is no rescue request number {request_id}; nothing was changed."
+        row = rows[0]
+        return (f"Rescue request {request_id} at {row['location']} was not assigned to {doctor_name}. "
+                "The database has no doctor-assignment field for rescue requests. Its supported status can be set to assigned.")
 
     @tool("accept_request")
     def accept_request(request_id: int, animal_name: str) -> str:
-        """The animal of a rescue request has arrived: add it to the shelter under the name the user gives. Find request_id with animals_in_shelter first."""
+        """The animal of a rescue request has arrived: add it under the name the user gives. Find its ID with find_rescue_request first."""
         return change(actions.accept_request, request_id, animal_name)
 
     @tool("set_doctor_available")
@@ -421,6 +508,11 @@ def make_tools(user, used, saved, waiting):
         """Prepare approving or rejecting an adoption request by its number. The user confirms it with a button."""
         return ask_first("decide_request", request_id, "approved" if approve else "rejected")
 
+    @tool("cancel_adoption_request")
+    def cancel_adoption_request(request_id: int) -> str:
+        """Cancel one pending adoption request by ID. Customers may cancel only their own request."""
+        return change(actions.cancel_adoption_request, request_id)
+
     @tool("list_accounts")
     def list_accounts() -> str:
         """User accounts and whether they are approved."""
@@ -443,26 +535,40 @@ def make_tools(user, used, saved, waiting):
 
     @tool("run_simulation")
     def run_simulation(doctors: int = 0, staff: int = 0, capacity: int = 0, arrivals_per_day: float = 0) -> str:
-        """Run the shelter agent-based simulation from current database values. Set only what the user wants to change; 0 keeps the current value. Call it once per setup to compare."""
+        """Run a simulation. Set only requested changes; 0 keeps inputs. Results are modeled, not live animal records; staff/capacity are defaults, not database values."""
         start = insights.current_params()
         changes = {k: v for k, v in dict(doctors=doctors, staff=staff, capacity=capacity,
                                          arrivals_per_day=arrivals_per_day).items() if 0 < v <= 200}
         scenarios = [("current setup", start)] + ([("changed setup", replace(start, **changes))] if changes else [])
         if not arrivals_per_day:
             scenarios = with_busy_day(scenarios)
+        results = {}
+        for name, params in scenarios:
+            row = dict(doctors=params.doctors, staff=params.staff, capacity=params.capacity)
+            row.update(experiment(params))
+            results[name] = row
         return out({"inputs_from_database": vars(start), "changes": changes,
-                    "results": {name: experiment(p) for name, p in scenarios}})
+                    "live_registered_animals": db.query(
+                        "SELECT COUNT(*) n FROM animals WHERE status!='adopted'")[0]["n"],
+                    "input_sources": {"doctors": "available doctor records",
+                                      "arrivals_per_day": "animals registered in the last 30 days",
+                                      "staff": "simulation default; not stored in the database",
+                                      "capacity": "simulation default; not stored in the database"},
+                    "results": results,
+                    "not_modeled": ["food consumption", "medicine consumption", "budget"]})
 
     shelter = [animals_in_shelter, register_animal, set_animal_status]
-    requests = [create_rescue_request, set_request_status, accept_request]
-    adoptions = [search_animals, adoption_requests, add_adoption_request, decide_adoption, decide_adoption_request]
+    requests = [create_rescue_request, find_rescue_request, set_request_status, accept_request,
+                assign_rescue_request_to_doctor]
+    adoptions = [search_animals, adoption_requests, add_adoption_request, decide_adoption,
+                 decide_adoption_request, cancel_adoption_request]
     return {"customer": {"rescue": [report_animal, my_requests],
-                         "adoption": [search_animals, request_adoption, my_requests]},
+                         "adoption": [search_animals, request_adoption, cancel_adoption_request, my_requests]},
             "vet": {"rescue": shelter,
-                    "medical": [doctors_and_medicines, mark_treated, add_medical_record, record_prescription]},
+                    "medical": [doctors_and_medicines, set_animal_condition, mark_treated, add_medical_record, record_prescription]},
             "staff": {"rescue": shelter + requests, "adoption": adoptions},
             "manager": {"rescue": shelter + requests,
-                        "medical": [doctors_and_medicines, assign_doctor, set_doctor_available, add_medicine, set_medicine_stock],
+                        "medical": [doctors_and_medicines, set_animal_condition, assign_doctor, set_doctor_available, add_medicine, set_medicine_stock],
                         "adoption": adoptions + [monthly_report, run_simulation],
                         "accounts": [list_accounts, set_account_access]}}[user["role"]]
 
@@ -500,7 +606,15 @@ def answer_ai(question, user, history, saved, waiting):
     plan = run_agent(models, changes, "Manager Agent", "Send each request to the right specialist",
                      f"{context}\n\nSpecialists:\n{choices}\n\nWhich are needed? Use as few as possible.",
                      "Only specialist names separated by commas, or none for a greeting").lower()
-    names = [n for n in tools if n in plan]
+    routed = specialist_route(question)
+    if routed:
+        names = [routed] if routed in tools else []
+        if routed == "adoption" and re.search(r"\b(monthly|report|simulation|simulate|compare|optimi[sz])\b", question, re.I):
+            available_tools = {tool.name for tool in tools.get(routed, [])}
+            if not available_tools.intersection({"monthly_report", "run_simulation"}):
+                names = []
+    else:
+        names = [n for n in tools if n in plan]
 
     drafts = []
     for name in names:
@@ -508,7 +622,11 @@ def answer_ai(question, user, history, saved, waiting):
         drafts.append(title + ": " + run_agent(
             models, changes, title, f"Handle {scope} using your tools",
             f"{context}\n\nFindings so far: {drafts or 'none'}\n\nUse your tools for every fact. "
-            "If the tools do not have the answer, say so. If you have no tool for an action, say that this account cannot do it.", "A short, accurate answer", tools[name]))
+            "Use rescue request IDs returned by find_rescue_request; never use request details as an animal name. "
+            "A rescue request cannot be assigned to a doctor because the database has no doctor-assignment field; do not claim that it was. "
+            "Condition and shelter status are different fields. Use an exact adoption request ID for approval or rejection. "
+            "If the tools do not have the answer, say so. If you have no tool for an action, say that this account cannot do it.",
+            "A short, accurate answer", tools[name]))
 
     can = ", ".join(sorted({t.name.replace("_", " ") for group in tools.values() for t in group}))
     records = json.dumps(used)[:20000]
@@ -518,6 +636,9 @@ def answer_ai(question, user, history, saved, waiting):
                      "Correct anything the records do not support, then write the final reply in the user's language. "
                      "Every action listed as saved has succeeded, so report it as done, even if the records do not show it. Never report any other action as done. "
                      "If something waits for Confirm, ask the user to press the Confirm button below. "
+                     "Use one specific adoption request ID for each confirmation. Condition is not status; treatment counts come from treatment dates, not the needs-attention status. "
+                     "Simulation populations are simulated, not registered animals; label model-default capacity and staff as assumptions. "
+                     "Rescue request status 'assigned' is not a doctor assignment. "
                      f"This account can only do these things: {can}. If the user asked for anything else, say that their account "
                      "is not allowed to do it, and do not say that a record is missing. "
                      "Speak as one assistant and do not name the agents.", "The final reply only")

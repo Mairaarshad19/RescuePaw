@@ -52,11 +52,11 @@ def monthly_report():
         GROUP BY month ORDER BY month""")
 
 def current_params():
-    """Simulation inputs taken from the database (other values stay assumptions)."""
+    """Use recorded arrivals and available doctors; other values are model defaults."""
     since = str(date.today() - timedelta(days=30))
     arrivals = db.query("SELECT COUNT(*) n FROM animals WHERE arrived>=?", (since,))[0]["n"]
     doctors = db.query("SELECT COUNT(*) n FROM doctors WHERE available=1")[0]["n"]
-    return Params(doctors=max(1, doctors), arrivals_per_day=round(max(arrivals, 1) / 30, 2))
+    return Params(doctors=doctors, arrivals_per_day=round(arrivals / 30, 2))
 
 def treatments():
     """Every animal with its doctor and treatment date; untreated animals first."""
@@ -65,3 +65,12 @@ def treatments():
                COALESCE(a.treated_on,'not yet') treated
         FROM animals a LEFT JOIN doctors d ON d.id=a.doctor_id
         ORDER BY a.treated_on IS NOT NULL, a.treated_on DESC""")
+
+def treatment_report(month=None):
+    """Count recorded treatment dates separately from animals with no treatment date."""
+    rows = treatments()
+    treated = [r for r in rows if r["treated"] != "not yet"
+               and (month is None or r["treated"].startswith(month))]
+    not_treated = [r for r in rows if r["treated"] == "not yet"]
+    return {"month": month, "treated_count": len(treated), "not_treated_count": len(not_treated),
+            "treated": treated, "not_treated": not_treated}

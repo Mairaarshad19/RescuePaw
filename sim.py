@@ -176,12 +176,15 @@ class Shelter(mesa.Model):
         pending = [a for a in self.animals() if a.state in ("intake", "exam_wait")]
         normal = self.waits + [self.hour - a.arrived for a in pending if not a.urgent]
         urgent = self.urgent_waits + [self.hour - a.arrived for a in pending if a.urgent]
+        population = [r["animals"] for r in self.history if r["day"] > p.warmup_days]
         return {
             "turned_away_pct": 100 * s["turned_away"] / max(1, s["reports"]),
+            "turned_away_per_day": s["turned_away"] / max(1, days),
             "avg_wait_h": mean(normal or [0]),
             "urgent_wait_h": mean(urgent or [0]),
             "missed_meals_per_day": s["missed_meals"] / days,
             "adoptions_per_day": s["adopted"] / days,
+            "expected_population": mean(population or [len(self.animals())]),
             "occupancy_pct": 100 * mean(self.occupancy),
             "doctor_load_pct": 100 * self.busy["doctor"] / max(1, p.doctors * hours),
             "staff_load_pct": 100 * self.busy["staff"] / max(1, p.staff * hours),

@@ -1,7 +1,7 @@
 """Run: python test_chatbot.py  (every chatbot operation, on a temporary database)"""
 import os, tempfile
 import db, auth, actions
-from agents import answer, make_tools
+from agents import answer, make_tools, specialist_route
 db.PATH = os.path.join(tempfile.mkdtemp(), "c.db"); db.init()
 def make(u, role):
     auth.register(u, u, "password123", role, "123")
@@ -126,3 +126,135 @@ for messages, expect in [
     assert expect.lower() in got.lower(), (messages, got)
 assert db.query("SELECT color FROM animals WHERE name='Mimi'")[0]["color"] == "orange"
 print("Phrasing tests passed")
+
+# targeted field, routing, request, confirmation and fallback checks
+assert specialist_route("Mark Dr. Sample One as unavailable") == "medical"
+assert specialist_route("Change Mano's condition to injured") == "medical"
+assert specialist_route("Assign the latest rescue request to Dr. Sample One") == "rescue"
+assert specialist_route("Approve account vet1") == "accounts"
+assert specialist_route("Show monthly animal report") == "adoption"
+
+before = db.query("SELECT condition,status FROM animals WHERE name='Mano'")[0]
+out = answer("Change Mano's condition to injured", boss)
+after = db.query("SELECT condition,status FROM animals WHERE name='Mano'")[0]
+assert "condition is now injured" in out["text"] and "Medical" in out["agents"]
+assert after == {"condition": "injured", "status": before["status"]}, (before, after)
+answer("Mark Mano as available", boss)
+after_status = db.query("SELECT condition,status FROM animals WHERE name='Mano'")[0]
+assert after_status == {"condition": "injured", "status": "available"}, after_status
+bad_condition = answer("Set Mano condition to in care", boss)
+assert "Specify a condition" in bad_condition["text"]
+assert db.query("SELECT status FROM animals WHERE name='Mano'")[0]["status"] == "available"
+try:
+    actions.set_animal_condition(staff, "Mano", "ill")
+    raise SystemExit("staff changed a medical condition")
+except PermissionError:
+    pass
+vet_user = make("fixvet", "vet")
+doctor_id = db.query("SELECT id FROM doctors WHERE name='Dr. Sample One'")[0]["id"]
+db.execute("UPDATE doctors SET user_id=?,available=1 WHERE id=?", (vet_user["id"], doctor_id))
+actions.register_animal(boss, "Assigned Patient", "cat", "healthy")
+actions.assign_doctor(boss, "Assigned Patient", "Dr. Sample One")
+actions.set_animal_condition(vet_user, "Assigned Patient", "recovering")
+assert db.query("SELECT condition FROM animals WHERE name='Assigned Patient'")[0]["condition"] == "recovering"
+assert "Medical" in answer("Mark Dr. Sample One as unavailable", boss)["agents"]
+assert db.query("SELECT available FROM doctors WHERE id=?", (doctor_id,))[0]["available"] == 0
+actions.set_doctor_available(boss, "Dr. Sample One", True)
+
+request_id = actions.create_request(boss, "Test", "Test Reference Station", "injured dog")
+request_id = db.query(
+    "SELECT id FROM rescue_requests WHERE location='Test Reference Station' ORDER BY id DESC LIMIT 1")[0]["id"]
+lookup = answer("Show rescue request near Test Reference Station", boss)
+assert lookup["data"]["rows"][0]["id"] == request_id, lookup
+unsupported = answer("Assign the latest rescue request to Dr. Sample One", boss)
+assert "no doctor-assignment field" in unsupported["text"]
+assert db.query("SELECT status FROM rescue_requests WHERE id=?", (request_id,))[0]["status"] == "pending"
+answer("Assign the latest rescue request", boss)
+assert db.query("SELECT status FROM rescue_requests WHERE id=?", (request_id,))[0]["status"] == "assigned"
+answer("Cancel rescue request near Test Reference Station", boss)
+assert db.query("SELECT status FROM rescue_requests WHERE id=?", (request_id,))[0]["status"] == "cancelled"
+accepted_id = actions.create_request(boss, "Test", "Acceptance Reference", "injured dog")
+accepted_id = db.query(
+    "SELECT id FROM rescue_requests WHERE location='Acceptance Reference' ORDER BY id DESC LIMIT 1")[0]["id"]
+accepted = answer("Accept latest rescue request as NewRescueAnimal", boss)
+assert "NewRescueAnimal" in accepted["text"]
+assert db.query("SELECT status FROM rescue_requests WHERE id=?", (accepted_id,))[0]["status"] == "completed"
+assert db.query("SELECT 1 FROM animals WHERE name='NewRescueAnimal'")
+assert not actions.find_rescue_requests(boss, request_id=999999)
+
+request_a = actions.create_adoption(boss, "Coco", "Unique Adopter A", "contact A")
+request_b = actions.create_adoption(boss, "Coco", "Unique Adopter B", "contact B")
+request_a = db.query("SELECT id FROM adoptions WHERE adopter='Unique Adopter A'")[0]["id"]
+request_b = db.query("SELECT id FROM adoptions WHERE adopter='Unique Adopter B'")[0]["id"]
+tool_saved, confirmations = [], []
+toolset = {t.name: t for group in make_tools(boss, [], tool_saved, confirmations).values() for t in group}
+toolset["decide_adoption"].run(animal_name="Coco", approve=True, adopter="Unique Adopter A")
+toolset["decide_adoption_request"].run(request_id=request_b, approve=False)
+assert [item["args"][0] for item in confirmations] == [request_a, request_b], confirmations
+actions.confirm(boss, confirmations[0])
+assert db.query("SELECT status FROM adoptions WHERE id=?", (request_a,))[0]["status"] == "approved"
+assert db.query("SELECT status FROM adoptions WHERE id=?", (request_b,))[0]["status"] == "pending"
+actions.confirm(boss, confirmations[1])
+assert db.query("SELECT status FROM adoptions WHERE id=?", (request_b,))[0]["status"] == "rejected"
+try:
+    actions.confirm(boss, confirmations[0])
+    raise SystemExit("an approved adoption was approved twice")
+except ValueError:
+    pass
+cancel_id = actions.create_adoption(boss, "Bella", "Cancellation Test", "contact C")
+cancel_id = db.query("SELECT id FROM adoptions WHERE adopter='Cancellation Test'")[0]["id"]
+assert "cancelled" in actions.cancel_adoption_request(boss, cancel_id)
+assert db.query("SELECT status FROM adoptions WHERE id=?", (cancel_id,))[0]["status"] == "cancelled"
+try:
+    actions.cancel_adoption_request(boss, cancel_id)
+    raise SystemExit("a cancelled adoption request was cancelled twice")
+except ValueError:
+    pass
+try:
+    actions.cancel_adoption_request(boss, request_a)
+    raise SystemExit("an approved adoption request was cancelled")
+except ValueError:
+    pass
+
+auth.register("targetone", "Twin Name", "test-only-password", "customer")
+auth.register("targettwo", "Twin Name", "test-only-password", "customer")
+target_id = db.query("SELECT id FROM users WHERE username='targetone'")[0]["id"]
+other_id = db.query("SELECT id FROM users WHERE username='targettwo'")[0]["id"]
+account_out = answer("Block account targetone", boss)
+assert account_out["confirm"][0]["args"][0] == target_id
+actions.confirm(boss, account_out["confirm"][0])
+assert db.query("SELECT approved FROM users WHERE id=?", (target_id,))[0]["approved"] == 0
+assert db.query("SELECT approved FROM users WHERE id=?", (other_id,))[0]["approved"] == 1
+
+dedupe_saved, dedupe_waiting = [], []
+dedupe_tools = {t.name: t for group in make_tools(boss, [], dedupe_saved, dedupe_waiting).values() for t in group}
+first = dedupe_tools["create_rescue_request"].run(reporter="Test", location="Retry Idempotency Station", details="test report")
+second = dedupe_tools["create_rescue_request"].run(reporter="Test", location="Retry Idempotency Station", details="test report")
+assert first == second and len(dedupe_saved) == 1
+assert db.query("SELECT COUNT(*) n FROM rescue_requests WHERE location='Retry Idempotency Station'")[0]["n"] == 1
+
+import agents
+original_answer_ai = agents.answer_ai
+def fail_after_save(question, user, history, saved, waiting):
+    saved.append(actions.create_request(user, user["name"], "Fallback Station", "already saved"))
+    raise RuntimeError("Gemini unavailable after save")
+agents.answer_ai = fail_after_save
+try:
+    from unittest import mock
+    with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-key-not-real"}):
+        fallback = answer("Create rescue request at Fallback Station: already saved", boss, use_ai=True)
+finally:
+    agents.answer_ai = original_answer_ai
+assert "created" in fallback["text"] and fallback["notes"]
+assert db.query("SELECT COUNT(*) n FROM rescue_requests WHERE location='Fallback Station'")[0]["n"] == 1
+def fail_before_save(question, user, history, saved, waiting):
+    raise RuntimeError("Gemini unavailable before any action")
+agents.answer_ai = fail_before_save
+try:
+    with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "test-key-not-real"}):
+        fallback = answer("Create rescue request at Offline Station: fallback works", boss, use_ai=True)
+finally:
+    agents.answer_ai = original_answer_ai
+assert "created" in fallback["text"] and fallback["notes"]
+assert db.query("SELECT COUNT(*) n FROM rescue_requests WHERE location='Offline Station'")[0]["n"] == 1
+print("Targeted chatbot regression tests passed")

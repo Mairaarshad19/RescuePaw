@@ -109,6 +109,84 @@ press("Pause"); assert at.session_state.live_run == "paused"
 press("Reset"); assert at.session_state.live_model.hour == 0
 press("Start"); assert at.session_state.live_run == "on" and not at.exception
 print("Live view tests passed")
+
+# Reports use recorded arrival and treatment dates, not the shelter status.
+import insights
+from agents import describe, simulate
+for row in insights.monthly_report():
+    actual = db.query(
+        "SELECT SUM(substr(arrived,1,7)=?) arrived, "
+        "SUM(substr(treated_on,1,7)=?) treated FROM animals",
+        (row["month"], row["month"]))[0]
+    adopted = db.query(
+        "SELECT COUNT(*) n FROM adoptions WHERE status='approved' AND substr(date,1,7)=?",
+        (row["month"],))[0]["n"]
+    assert row["arrived"] == actual["arrived"]
+    assert row["treated"] == actual["treated"]
+    assert row["adopted"] == adopted
+treatment_report = insights.treatment_report()
+assert treatment_report["treated_count"] == db.query(
+    "SELECT COUNT(*) n FROM animals WHERE treated_on IS NOT NULL")[0]["n"]
+assert treatment_report["not_treated_count"] == db.query(
+    "SELECT COUNT(*) n FROM animals WHERE treated_on IS NULL")[0]["n"]
+assert any(r["doctor"] != "not assigned"
+           for r in treatment_report["treated"] + treatment_report["not_treated"])
+
+live_count = db.query("SELECT COUNT(*) n FROM animals WHERE status!='adopted'")[0]["n"]
+simulation = simulate("simulate current setup", 2, Params(doctors=2, staff=3, capacity=30, arrivals_per_day=8))
+assert simulation["live_registered_animals"] == live_count
+row = simulation["rows"][0]
+assert (row["doctors"], row["staff"], row["capacity"]) == (2, 3, 30)
+assert 0 <= row["expected_population"] <= row["capacity"]
+assert "simulated, not live animal counts" in describe(simulation)
+assert "food, medicine and budget consumption are not modeled" in describe(simulation).lower()
+print("Report and simulation verification tests passed")
+
+# Existing adoption tables are migrated without losing rows.
+import sqlite3
+previous_path = db.PATH
+legacy_path = os.path.join(tempfile.mkdtemp(), "legacy.db")
+con = sqlite3.connect(legacy_path)
+con.executescript("""
+CREATE TABLE animals(id INTEGER PRIMARY KEY, name TEXT NOT NULL, species TEXT, condition TEXT,
+  status TEXT CHECK(status IN ('needs attention','in care','available','adopted')), arrived TEXT);
+CREATE TABLE adoptions(id INTEGER PRIMARY KEY, animal_id INTEGER REFERENCES animals, adopter TEXT NOT NULL,
+  contact TEXT, status TEXT CHECK(status IN ('pending','approved','rejected')), date TEXT);
+INSERT INTO animals(id,name,species,condition,status,arrived)
+  VALUES(42,'Legacy Animal','cat','healthy','available','2026-12-01');
+INSERT INTO adoptions(id,animal_id,adopter,contact,status,date)
+  VALUES(71,999,'Legacy Adopter','contact','pending','2026-12-02');
+""")
+con.close()
+try:
+    db.PATH = legacy_path
+    try:
+        db.init()
+        raise AssertionError("invalid legacy foreign key did not fail migration")
+    except sqlite3.IntegrityError:
+        pass
+    assert db.query("SELECT id,animal_id,adopter,status FROM adoptions WHERE id=71")[0] == {
+        "id": 71, "animal_id": 999, "adopter": "Legacy Adopter", "status": "pending"}
+    assert not db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='adoptions_new'")
+    db.execute("UPDATE adoptions SET animal_id=42 WHERE id=71")
+    db.init()
+    assert db.query("SELECT id,animal_id,adopter,status FROM adoptions WHERE id=71")[0] == {
+        "id": 71, "animal_id": 42, "adopter": "Legacy Adopter", "status": "pending"}
+    assert "cancelled" in db.query(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='adoptions'")[0]["sql"]
+    assert not db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='adoptions_new'")
+    assert any(fk["table"] == "animals" and fk["from"] == "animal_id"
+               for fk in db.query("PRAGMA foreign_key_list(adoptions)"))
+    assert not db.query("PRAGMA foreign_key_check")
+    assert "cancelled" in actions.cancel_adoption_request(boss, 71)
+    assert db.query("SELECT status FROM adoptions WHERE id=71")[0]["status"] == "cancelled"
+    schema_version = db.query("PRAGMA schema_version")[0]["schema_version"]
+    db.init()
+    assert db.query("PRAGMA schema_version")[0]["schema_version"] == schema_version
+finally:
+    db.PATH = previous_path
+print("Adoption migration tests passed")
+
 # admin recovery through Secrets
 db.PATH = os.path.join(tempfile.mkdtemp(), "r.db"); db.init()
 auth.recover_admin("owner", "firstpass1"); assert auth.login("owner", "firstpass1")
